@@ -21,11 +21,15 @@ func isAuthorizedPeer(uid: uid_t, gid: gid_t) -> Bool {
     guard let pw = getpwuid(uid), let userName = pw.pointee.pw_name else { return false }
     var ngroups: Int32 = 32
     var groups = [Int32](repeating: 0, count: Int(ngroups))
-    if getgrouplist(userName, Int32(pw.pointee.pw_gid), &groups, &ngroups) >= 0 {
-        for i in 0..<Int(ngroups) {
-            if gid_t(groups[i]) == adminGid {
-                return true
-            }
+    if getgrouplist(userName, Int32(pw.pointee.pw_gid), &groups, &ngroups) < 0, ngroups > 0 {
+        groups = [Int32](repeating: 0, count: Int(ngroups))
+        guard getgrouplist(userName, Int32(pw.pointee.pw_gid), &groups, &ngroups) >= 0 else {
+            return false
+        }
+    }
+    for i in 0..<Int(ngroups) {
+        if gid_t(groups[i]) == adminGid {
+            return true
         }
     }
     return false
@@ -96,28 +100,34 @@ final class FanboyDaemon: @unchecked Sendable {
         }
         isShuttingDown = true
         let shouldRevert = config.failsafe.revertToAutoOnExit
+        let fdToClose = serverFD
+        serverFD = -1
         stateLock.unlock()
 
         logMessage("Shutting down (\(reason))...")
-        timer?.cancel()
-        timer = nil
 
-        if serverFD >= 0 {
-            Darwin.close(serverFD)
-            serverFD = -1
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
         }
         unlink(socketPath)
 
-        if shouldRevert && !dryRun {
-            revertAllPhysicalFansToAuto(logPrefix: "Failsafe on exit")
+        // Drain controlQueue so no in-flight tick can write SMC after failsafe auto-revert
+        // or access SMC after smc.close().
+        controlQueue.sync {
+            self.timer?.cancel()
+            self.timer = nil
+
+            if shouldRevert && !self.dryRun {
+                self.revertAllPhysicalFansToAuto(logPrefix: "Failsafe on exit")
+            }
+            self.smc.close()
         }
-        smc.close()
         logMessage("fanboyd stopped cleanly.")
     }
 
     // MARK: - Control Loop
 
-    private func startControlTimer() {
+    private func startControlTimerLockedOnControlQueue() {
         let t = DispatchSource.makeTimerSource(queue: controlQueue)
         stateLock.lock()
         let interval = max(0.5, min(config.smoothing.pollIntervalSeconds, 5.0))
@@ -131,18 +141,28 @@ final class FanboyDaemon: @unchecked Sendable {
         timer = t
     }
 
-    private func rescheduleTimerIfNeeded(oldInterval: Double, newInterval: Double) {
+    private func startControlTimer() {
+        controlQueue.sync {
+            self.startControlTimerLockedOnControlQueue()
+        }
+    }
+
+    private func rescheduleTimerIfNeededOnControlQueue(oldInterval: Double, newInterval: Double) {
         let clampedOld = max(0.5, min(oldInterval, 5.0))
         let clampedNew = max(0.5, min(newInterval, 5.0))
         guard abs(clampedOld - clampedNew) > 0.05 else { return }
         timer?.cancel()
         timer = nil
-        startControlTimer()
+        startControlTimerLockedOnControlQueue()
     }
 
     private func runControlTick() {
         let now = Date()
         stateLock.lock()
+        if isShuttingDown {
+            stateLock.unlock()
+            return
+        }
         let currentConfig = config
         let dt = now.timeIntervalSince(lastTickDate)
         lastTickDate = now
@@ -165,16 +185,19 @@ final class FanboyDaemon: @unchecked Sendable {
             physicalFans: physicalFans,
             sensors: sensors,
             config: currentConfig,
-            deltaTime: dt
+            deltaTime: dt,
+            hardwareModel: hardwareModel
+        )
+
+        let groups = FanControlEngine.buildFanGroups(
+            physicalFans: physicalFans,
+            linkDualExhaust: currentConfig.linkDualExhaust,
+            hardwareModel: hardwareModel
         )
 
         var writeErr: String? = nil
         if !dryRun {
-            let groupById = Dictionary(uniqueKeysWithValues: FanControlEngine.buildFanGroups(
-                physicalFans: physicalFans,
-                linkDualExhaust: currentConfig.linkDualExhaust,
-                hardwareModel: hardwareModel
-            ).map { ($0.id, $0) })
+            let groupById = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
 
             for cmd in commands {
                 if let targetRPM = cmd.targetRPM {
@@ -227,10 +250,6 @@ final class FanboyDaemon: @unchecked Sendable {
         }
 
         // Build FanGroupStatus snapshot
-        let groups = FanControlEngine.buildFanGroups(
-            physicalFans: physicalFans,
-            linkDualExhaust: currentConfig.linkDualExhaust
-        )
         let cmdMap = Dictionary(uniqueKeysWithValues: commands.map { ($0.groupId, $0) })
 
         let fanStatuses: [FanGroupStatus] = groups.map { g in
@@ -316,13 +335,17 @@ final class FanboyDaemon: @unchecked Sendable {
             raw[pathBytes.count] = 0
         }
 
+        // Restrict umask around bind() so the socket is never world-accessible before chown/chmod.
+        let prevUmask = umask(0o077)
         let bindRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard bindRes == 0 else {
-            let msg = String(cString: strerror(errno))
+            let errCode = errno
+            _ = umask(prevUmask)
+            let msg = String(cString: strerror(errCode))
             Darwin.close(fd)
             throw IPCError.ioFailed("bind(\(socketPath)) failed: \(msg)")
         }
@@ -332,6 +355,7 @@ final class FanboyDaemon: @unchecked Sendable {
             _ = chown(socketPath, 0, adminGrp.pointee.gr_gid)
         }
         _ = chmod(socketPath, 0o660)
+        _ = umask(prevUmask)
 
         guard Darwin.listen(fd, 16) == 0 else {
             let msg = String(cString: strerror(errno))
@@ -414,23 +438,27 @@ final class FanboyDaemon: @unchecked Sendable {
             }
             return .error("Status not ready yet")
 
-        case .setConfig(let newConfig):
+        case .setConfig(let rawConfig):
             guard authorized else { return .error(IPCError.unauthorized.localizedDescription) }
-            stateLock.lock()
-            let oldInterval = config.smoothing.pollIntervalSeconds
-            config = newConfig
-            stateLock.unlock()
+            let sanitizedConfig = rawConfig.sanitized()
 
-            do {
-                try ConfigStore.save(newConfig, to: configPath)
-            } catch {
-                logMessage("Warning: failed to persist config: \(error.localizedDescription)")
-            }
-
-            rescheduleTimerIfNeeded(oldInterval: oldInterval, newInterval: newConfig.smoothing.pollIntervalSeconds)
-
-            // Apply immediately on the control queue so the response reflects updated state right away.
+            // Serialize config persistence, timer updates, and immediate tick on controlQueue.
             controlQueue.sync {
+                self.stateLock.lock()
+                let oldInterval = self.config.smoothing.pollIntervalSeconds
+                self.config = sanitizedConfig
+                self.stateLock.unlock()
+
+                do {
+                    try ConfigStore.save(sanitizedConfig, to: self.configPath)
+                } catch {
+                    logMessage("Warning: failed to persist config: \(error.localizedDescription)")
+                }
+
+                self.rescheduleTimerIfNeededOnControlQueue(
+                    oldInterval: oldInterval,
+                    newInterval: sanitizedConfig.smoothing.pollIntervalSeconds
+                )
                 self.runControlTick()
             }
 
@@ -442,18 +470,18 @@ final class FanboyDaemon: @unchecked Sendable {
 
         case .revertAllToAuto:
             guard authorized else { return .error(IPCError.unauthorized.localizedDescription) }
-            stateLock.lock()
-            var updated = config
-            for key in updated.fanModes.keys {
-                updated.fanModes[key] = .auto
-            }
-            updated.activePresetName = "Auto"
-            config = updated
-            stateLock.unlock()
-
-            try? ConfigStore.save(updated, to: configPath)
-
             controlQueue.sync {
+                self.stateLock.lock()
+                var updated = self.config
+                for key in updated.fanModes.keys {
+                    updated.fanModes[key] = .auto
+                }
+                updated.activePresetName = "Auto"
+                self.config = updated
+                self.stateLock.unlock()
+
+                try? ConfigStore.save(updated, to: self.configPath)
+
                 if !self.dryRun {
                     self.revertAllPhysicalFansToAuto(logPrefix: "User requested Auto")
                 }

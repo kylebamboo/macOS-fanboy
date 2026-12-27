@@ -25,6 +25,7 @@ public final class FanControlEngine: @unchecked Sendable {
     /// Last commanded RPM per fan group (for smooth ramp-rate limiting)
     private var lastCommandedRPM: [String: Double] = [:]
     private var consecutiveSensorFailures: Int = 0
+    private var emergencyLatched: Bool = false
 
     public private(set) var failsafeTriggered: Bool = false
     public private(set) var failsafeReason: String?
@@ -36,6 +37,7 @@ public final class FanControlEngine: @unchecked Sendable {
         latchedRuleTemps.removeAll()
         lastCommandedRPM.removeAll()
         consecutiveSensorFailures = 0
+        emergencyLatched = false
         failsafeTriggered = false
         failsafeReason = nil
     }
@@ -78,15 +80,32 @@ public final class FanControlEngine: @unchecked Sendable {
         physicalFans: [PhysicalFanInfo],
         sensors: [SensorReading],
         config: FanboyConfig,
-        deltaTime: Double
+        deltaTime: Double,
+        hardwareModel: String = HardwareInfo.modelIdentifier()
     ) -> [FanGroupCommand] {
-        let dt = max(0.1, min(deltaTime, 10.0))
-        let groups = Self.buildFanGroups(physicalFans: physicalFans, linkDualExhaust: config.linkDualExhaust)
+        let safeConfig = config.sanitized()
+        let dt = max(0.1, min(deltaTime.isFinite ? deltaTime : 1.0, 10.0))
+        let groups = Self.buildFanGroups(
+            physicalFans: physicalFans,
+            linkDualExhaust: safeConfig.linkDualExhaust,
+            hardwareModel: hardwareModel
+        )
+
+        // Prune stale rule UUIDs from latchedRuleTemps so memory stays bounded across config edits.
+        var activeRuleIDs = Set<UUID>()
+        for mode in safeConfig.fanModes.values {
+            if case .sensorBased(let rules) = mode {
+                for r in rules where r.enabled {
+                    activeRuleIDs.insert(r.id)
+                }
+            }
+        }
+        latchedRuleTemps = latchedRuleTemps.filter { activeRuleIDs.contains($0.key) }
 
         // Failsafe check: no valid sensors read
         if sensors.isEmpty {
             consecutiveSensorFailures += 1
-            if consecutiveSensorFailures >= max(1, config.failsafe.maxConsecutiveSensorFailures) {
+            if consecutiveSensorFailures >= max(1, safeConfig.failsafe.maxConsecutiveSensorFailures) {
                 failsafeTriggered = true
                 failsafeReason = "Failed to read temperature sensors for \(consecutiveSensorFailures) consecutive ticks. Reverted fans to Auto."
                 return groups.map { g in
@@ -110,24 +129,31 @@ public final class FanControlEngine: @unchecked Sendable {
         }
 
         // Build sensor lookup and update EMA smoothed temps
-        let alpha = min(max(config.smoothing.emaAlpha, 0.05), 1.0)
+        let alpha = safeConfig.smoothing.emaAlpha
         var rawSensorMap: [String: SensorReading] = [:]
         rawSensorMap.reserveCapacity(sensors.count)
-        for s in sensors {
+        for s in sensors where s.celsius.isFinite {
             rawSensorMap[s.id] = s
-            if let prev = smoothedTemps[s.id] {
+            if let prev = smoothedTemps[s.id], prev.isFinite {
                 smoothedTemps[s.id] = alpha * s.celsius + (1.0 - alpha) * prev
             } else {
                 smoothedTemps[s.id] = s.celsius
             }
         }
 
-        // Emergency overheat check across CPU/GPU aggregate/core sensors
+        // Emergency overheat check across CPU/GPU aggregate/core sensors with 3.0°C release hysteresis
+        // to prevent thrashing between 100% RPM and normal speed right at the thermal ceiling.
         let maxCriticalTemp = sensors
             .filter { $0.id == VirtualSensorID.cpuCoreMax || $0.id == VirtualSensorID.gpuCoreMax || $0.category == .cpu || $0.category == .gpu }
             .map(\.celsius)
+            .filter(\.isFinite)
             .max() ?? 0
-        let emergencyActive = maxCriticalTemp >= config.failsafe.emergencyTempCelsius
+        if maxCriticalTemp >= safeConfig.failsafe.emergencyTempCelsius {
+            emergencyLatched = true
+        } else if emergencyLatched && maxCriticalTemp < safeConfig.failsafe.emergencyTempCelsius - 3.0 {
+            emergencyLatched = false
+        }
+        let emergencyActive = emergencyLatched
 
         var commands: [FanGroupCommand] = []
         commands.reserveCapacity(groups.count)
@@ -136,7 +162,7 @@ public final class FanControlEngine: @unchecked Sendable {
             let minRPM = group.fans.map(\.minRPM).min() ?? 1000
             let maxRPM = group.fans.map(\.maxRPM).max() ?? 3600
             let currentAvgRPM = group.fans.map(\.currentRPM).reduce(0, +) / Double(max(1, group.fans.count))
-            let mode = config.fanModes[group.id] ?? config.fanModes["*"] ?? .auto
+            let mode = safeConfig.fanModes[group.id] ?? safeConfig.fanModes["*"] ?? .auto
 
             if emergencyActive {
                 lastCommandedRPM[group.id] = maxRPM
@@ -173,7 +199,7 @@ public final class FanControlEngine: @unchecked Sendable {
                     currentHardwareRPM: currentAvgRPM,
                     minRPM: minRPM,
                     maxRPM: maxRPM,
-                    smoothing: config.smoothing,
+                    smoothing: safeConfig.smoothing,
                     dt: dt
                 )
                 commands.append(FanGroupCommand(
@@ -202,7 +228,7 @@ public final class FanControlEngine: @unchecked Sendable {
                     continue
                 }
 
-                let hysteresis = max(0, config.smoothing.hysteresisCelsius)
+                let hysteresis = max(0, safeConfig.smoothing.hysteresisCelsius)
                 var rawEvals: [(rule: SensorRule, rawTemp: Double, smoothedTemp: Double, demandedRPM: Double, fraction: Double)] = []
 
                 for rule in enabledRules {
@@ -261,7 +287,7 @@ public final class FanControlEngine: @unchecked Sendable {
                     currentHardwareRPM: currentAvgRPM,
                     minRPM: minRPM,
                     maxRPM: maxRPM,
-                    smoothing: config.smoothing,
+                    smoothing: safeConfig.smoothing,
                     dt: dt
                 )
 

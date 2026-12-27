@@ -35,6 +35,7 @@ public final class SMCClient: @unchecked Sendable {
     private let lock = NSLock()
     private var conn: io_connect_t = 0
     private var keyInfoCache: [String: SMCKeyMetadata] = [:]
+    private var fanBoundsCache: [Int: (min: Double, max: Double)] = [:]
 
     public init() {}
 
@@ -59,6 +60,7 @@ public final class SMCClient: @unchecked Sendable {
             conn = 0
         }
         keyInfoCache.removeAll()
+        fanBoundsCache.removeAll()
     }
 
     public static func fourCC(_ s: String) -> UInt32 {
@@ -214,6 +216,9 @@ public final class SMCClient: @unchecked Sendable {
             let current = readDouble("F\(i)Ac") ?? 0
             let minRPM = readDouble("F\(i)Mn") ?? 1000
             let maxRPM = readDouble("F\(i)Mx") ?? 3500
+            lock.lock()
+            fanBoundsCache[i] = (minRPM, maxRPM)
+            lock.unlock()
             let target = readDouble("F\(i)Tg") ?? current
 
             // Apple Silicon uses F{i}md (lowercase md); older Macs use F{i}Md or FS! bitmask.
@@ -268,8 +273,22 @@ public final class SMCClient: @unchecked Sendable {
     /// Forces a fan to a specific target RPM (clamped to hardware min/max).
     /// Supports all Apple Silicon (M1/M2/M3/M4/M5+: Ftst + F{i}md + flt F{i}Tg) and Intel Macs (FS! / F{i}Md + fpe2).
     public func setFanTargetRPM(index: Int, rpm: Double) throws {
-        let minRPM = readDouble("F\(index)Mn") ?? 1000
-        let maxRPM = readDouble("F\(index)Mx") ?? 3600
+        lock.lock()
+        let cachedBounds = fanBoundsCache[index]
+        lock.unlock()
+
+        let minRPM: Double
+        let maxRPM: Double
+        if let cachedBounds {
+            minRPM = cachedBounds.min
+            maxRPM = cachedBounds.max
+        } else {
+            minRPM = readDouble("F\(index)Mn") ?? 1000
+            maxRPM = readDouble("F\(index)Mx") ?? 3600
+            lock.lock()
+            fanBoundsCache[index] = (minRPM, maxRPM)
+            lock.unlock()
+        }
         let clamped = min(max(rpm, minRPM), maxRPM)
 
         // On M1/M2/M3/M4 MacBook Pro, Mac mini, and iMac, thermalmonitord requires Ftst=1

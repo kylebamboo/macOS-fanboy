@@ -37,6 +37,7 @@ public final class AppViewModel {
     public var isInstallingDaemon: Bool = false
 
     private var pendingConfigAfterInstall: FanboyConfig?
+    private var inFlightConfigMutations: Int = 0
 
     private let ipc = IPCClient()
     private let localSMC = SMCClient()
@@ -93,8 +94,7 @@ public final class AppViewModel {
         }
     }
 
-    private func applyDaemonStatus(_ status: DaemonStatus) {
-        let justConnected = !daemonConnected
+    private func applyDaemonStatus(_ status: DaemonStatus, fromMutation: Bool = false) {
         daemonConnected = true
         daemonVersion = status.daemonVersion
         daemonPID = status.daemonPID
@@ -113,7 +113,7 @@ public final class AppViewModel {
             pendingConfigAfterInstall = nil
             config = pending
             sendConfigToDaemon(pending)
-        } else if justConnected || pendingConfigAfterInstall == nil {
+        } else if fromMutation || inFlightConfigMutations == 0 {
             config = status.config
         }
     }
@@ -134,12 +134,23 @@ public final class AppViewModel {
         let checkComp = now.timeIntervalSince(lastCompetitorCheck) > 15.0
         if checkComp { lastCompetitorCheck = now }
 
+        let hwModel = self.hardwareModel
         let snapshot = await Task.detached(priority: .utility) { () -> ([FanGroupStatus], [SensorReading], String?) in
             try? smc.open()
             let physicalFans = smc.readPhysicalFans()
             let readings = sm.readAllSensors()
-            let commands = eng.evaluate(physicalFans: physicalFans, sensors: readings, config: cfg, deltaTime: dt)
-            let groups = FanControlEngine.buildFanGroups(physicalFans: physicalFans, linkDualExhaust: cfg.linkDualExhaust)
+            let commands = eng.evaluate(
+                physicalFans: physicalFans,
+                sensors: readings,
+                config: cfg,
+                deltaTime: dt,
+                hardwareModel: hwModel
+            )
+            let groups = FanControlEngine.buildFanGroups(
+                physicalFans: physicalFans,
+                linkDualExhaust: cfg.linkDualExhaust,
+                hardwareModel: hwModel
+            )
             let cmdMap = Dictionary(uniqueKeysWithValues: commands.map { ($0.groupId, $0) })
 
             let fanStatuses: [FanGroupStatus] = groups.map { g in
@@ -249,13 +260,15 @@ public final class AppViewModel {
         config = next
 
         guard daemonConnected else { return }
+        inFlightConfigMutations += 1
         let ipcClient = self.ipc
         Task {
+            defer { inFlightConfigMutations = max(0, inFlightConfigMutations - 1) }
             let res = await Task.detached(priority: .userInitiated) {
                 try ipcClient.send(.revertAllToAuto)
             }.result
             if case .success(.status(let st)) = res {
-                applyDaemonStatus(st)
+                applyDaemonStatus(st, fromMutation: true)
             } else if case .failure(let err) = res {
                 lastError = err.localizedDescription
             }
@@ -279,8 +292,10 @@ public final class AppViewModel {
     }
 
     private func sendConfigToDaemon(_ cfg: FanboyConfig) {
+        inFlightConfigMutations += 1
         let ipcClient = self.ipc
         Task {
+            defer { inFlightConfigMutations = max(0, inFlightConfigMutations - 1) }
             let res: Result<IPCResponse, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     return .success(try ipcClient.send(.setConfig(cfg)))
@@ -291,7 +306,7 @@ public final class AppViewModel {
 
             switch res {
             case .success(.status(let st)):
-                applyDaemonStatus(st)
+                applyDaemonStatus(st, fromMutation: true)
                 lastError = st.lastWriteError
             case .success(.error(let msg)):
                 lastError = msg
@@ -318,21 +333,15 @@ public final class AppViewModel {
         }
     }
 
-    public var menuBarSummaryText: String {
-        var parts: [String] = []
-        if config.menuBar.showRPM, let primaryFan = fans.first {
-            parts.append("\(Int(primaryFan.currentRPM.rounded()))")
-        }
-        let sensorMap = Dictionary(uniqueKeysWithValues: sensors.map { ($0.id, $0) })
-        for sid in config.menuBar.pinnedSensorIds {
-            if let s = sensorMap[sid] {
-                parts.append("\(s.shortName) \(Int(s.celsius.rounded()))°")
-            }
-        }
-        if parts.isEmpty {
-            return "Fanboy"
-        }
-        return parts.joined(separator: " · ")
+    /// Single-quotes a POSIX shell argument safely so `$()`, backticks, spaces, and quotes cannot expand.
+    private static func posixSingleQuoted(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Escapes a string for embedding inside an AppleScript double-quoted string literal.
+    private static func appleScriptEscaped(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     public func runPrivilegedInstallScript(uninstall: Bool = false) {
@@ -352,8 +361,8 @@ public final class AppViewModel {
         lastError = nil
 
         let flag = uninstall ? "--uninstall-daemon" : "--install-daemon"
-        let escapedPath = scriptPath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let cmd = "do shell script \"\\\"\(escapedPath)\\\" \(flag)\" with administrator privileges"
+        let shellCommand = "\(Self.posixSingleQuoted(scriptPath)) \(flag)"
+        let cmd = "do shell script \"\(Self.appleScriptEscaped(shellCommand))\" with administrator privileges"
 
         Task.detached {
             let proc = Process()

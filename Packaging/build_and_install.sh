@@ -127,7 +127,7 @@ install_daemon() {
 
     echo "==> Bootstrapping $DAEMON_LABEL ..."
     launchctl bootstrap system "$PLIST_DEST"
-    launchctl kickstart -k "system/$DAEMON_LABEL"
+    launchctl kickstart "system/$DAEMON_LABEL" 2>/dev/null || true
 
     echo "==> Done! fanboyd is running as a system LaunchDaemon."
 }

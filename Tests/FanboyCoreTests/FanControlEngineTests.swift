@@ -212,4 +212,63 @@ struct FanControlEngineTests {
         let gpuKeys = ["Tg00", "Tg01", "Tg04", "Tg05", "Tg0C", "Tg0D"]
         #expect(SensorManager.selectRepresentativeKeys(gpuKeys, preferMiddleInTriplet: false) == ["Tg00", "Tg04", "Tg0C"])
     }
+
+    @Test("Emergency thermal override holds with 3°C release hysteresis to prevent thrashing")
+    func emergencyOverrideReleaseHysteresis() {
+        let engine = FanControlEngine()
+        var config = FanboyConfig.defaultConfig()
+        config.failsafe.emergencyTempCelsius = 98.0
+        config.fanModes["dual-exhaust"] = .constant(rpm: 1200)
+
+        func cpuMax(_ t: Double) -> [SensorReading] {
+            [SensorReading(id: VirtualSensorID.cpuCoreMax, name: "CPU Core Max", shortName: "CPU Max", category: .summary, isVirtual: true, celsius: t)]
+        }
+
+        // Hits 98.5°C -> triggers emergency override (3600 RPM)
+        let c1 = engine.evaluate(physicalFans: makeMacStudioFans(currentRPM: 1200), sensors: cpuMax(98.5), config: config, deltaTime: 1.0, hardwareModel: "Mac15,14")
+        #expect(c1[0].emergencyOverrideActive)
+        #expect(abs((c1[0].targetRPM ?? 0) - 3600) < 0.5)
+
+        // Drops slightly to 96.0°C (within 3°C release band) -> stays latched in emergency override!
+        let c2 = engine.evaluate(physicalFans: makeMacStudioFans(currentRPM: 3600), sensors: cpuMax(96.0), config: config, deltaTime: 1.0, hardwareModel: "Mac15,14")
+        #expect(c2[0].emergencyOverrideActive)
+
+        // Cools to 94.5°C (< 98 - 3) -> releases emergency override cleanly
+        let c3 = engine.evaluate(physicalFans: makeMacStudioFans(currentRPM: 3600), sensors: cpuMax(94.5), config: config, deltaTime: 1.0, hardwareModel: "Mac15,14")
+        #expect(!c3[0].emergencyOverrideActive)
+    }
+
+    @Test("FanboyConfig.sanitized clamps NaN and out-of-range values safely")
+    func configSanitization() {
+        var bad = FanboyConfig.defaultConfig()
+        bad.smoothing = SmoothingConfig(
+            emaAlpha: .nan,
+            hysteresisCelsius: -5.0,
+            maxRampUpRPMPerSec: .infinity,
+            maxRampDownRPMPerSec: 0,
+            pollIntervalSeconds: 0.01
+        )
+        bad.failsafe = FailsafeConfig(
+            revertToAutoOnExit: true,
+            maxConsecutiveSensorFailures: 0,
+            emergencyTempCelsius: 999.0
+        )
+        bad.fanModes["dual-exhaust"] = .sensorBased(rules: [
+            SensorRule(sensorId: VirtualSensorID.cpuCoreAverage, sensorName: "CPU", minTemp: 90, maxTemp: 40)
+        ])
+
+        let clean = bad.sanitized()
+        #expect(clean.smoothing.emaAlpha == 0.35)
+        #expect(clean.smoothing.hysteresisCelsius == 0.0)
+        #expect(clean.smoothing.maxRampUpRPMPerSec == 450)
+        #expect(clean.smoothing.maxRampDownRPMPerSec == 25)
+        #expect(clean.smoothing.pollIntervalSeconds == 0.5)
+        #expect(clean.failsafe.maxConsecutiveSensorFailures == 1)
+        #expect(clean.failsafe.emergencyTempCelsius == 108.0)
+        if case .sensorBased(let rules) = clean.fanModes["dual-exhaust"] {
+            #expect(rules[0].maxTemp >= rules[0].minTemp + 2.0)
+        } else {
+            Issue.record("Expected sensorBased mode")
+        }
+    }
 }

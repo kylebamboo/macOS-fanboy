@@ -11,6 +11,7 @@ public final class IOHIDSensorReader: @unchecked Sendable {
     private typealias GetFloatValueFn = @convention(c) (CFTypeRef, Int32) -> Double
 
     private let lock = NSLock()
+    private var cachedClient: CFTypeRef?
     private let create: CreateFn?
     private let setMatching: SetMatchingFn?
     private let copyServices: CopyServicesFn?
@@ -43,15 +44,29 @@ public final class IOHIDSensorReader: @unchecked Sendable {
         guard let create, let setMatching, let copyServices, let copyProperty, let copyEvent, let getFloat else {
             return []
         }
-        guard let client = create(kCFAllocatorDefault)?.takeRetainedValue() else {
-            return []
+
+        func fetchServices() -> [CFTypeRef]? {
+            if cachedClient == nil {
+                guard let newClient = create(kCFAllocatorDefault)?.takeRetainedValue() else {
+                    return nil
+                }
+                let matching: [String: Any] = [
+                    "PrimaryUsagePage": 0xff00,
+                    "PrimaryUsage": 5
+                ]
+                setMatching(newClient, matching as CFDictionary)
+                cachedClient = newClient
+            }
+            guard let client = cachedClient else { return nil }
+            return copyServices(client)?.takeRetainedValue() as? [CFTypeRef]
         }
-        let matching: [String: Any] = [
-            "PrimaryUsagePage": 0xff00,
-            "PrimaryUsage": 5
-        ]
-        setMatching(client, matching as CFDictionary)
-        guard let services = copyServices(client)?.takeRetainedValue() as? [CFTypeRef] else {
+
+        var services = fetchServices()
+        if services == nil || services?.isEmpty == true {
+            cachedClient = nil
+            services = fetchServices()
+        }
+        guard let services else {
             return []
         }
 

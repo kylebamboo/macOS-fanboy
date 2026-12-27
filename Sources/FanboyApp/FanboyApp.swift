@@ -28,11 +28,11 @@ struct FanboyApp: App {
             MenuBarView(vm: vm)
         } label: {
             let sensorMap = Dictionary(uniqueKeysWithValues: vm.sensors.map { ($0.id, $0) })
-            let pinned = vm.config.menuBar.pinnedSensorIds.compactMap { sensorMap[$0] }
             let img = MenuBarRenderer.render(
                 showRPM: vm.config.menuBar.showRPM,
                 currentRPM: vm.fans.first?.currentRPM,
-                pinnedSensors: pinned
+                pinnedSensorIds: vm.config.menuBar.pinnedSensorIds,
+                sensorMap: sensorMap
             )
             Image(nsImage: img)
         }

@@ -63,6 +63,24 @@ public enum VirtualSensorID {
     public static let gpuCoreMax = "virtual.gpu.max"
     public static let airflowAverage = "virtual.airflow.avg"
     public static let storageAverage = "virtual.storage.avg"
+
+    public static func fallbackShortName(for id: String) -> String {
+        switch id {
+        case cpuCoreAverage: return "CPU"
+        case cpuCoreMax: return "CPU Max"
+        case cpuPerfAverage: return "CPU-P"
+        case cpuEffAverage: return "CPU-E"
+        case gpuCoreAverage: return "GPU"
+        case gpuCoreMax: return "GPU Max"
+        case airflowAverage: return "Air"
+        case storageAverage: return "SSD"
+        default:
+            if id.hasPrefix("smc.") {
+                return String(id.dropFirst(4))
+            }
+            return "Temp"
+        }
+    }
 }
 
 // MARK: - Fan Hardware Readings
@@ -305,6 +323,57 @@ public struct FanboyConfig: Codable, Sendable, Equatable {
             presets: [balancedPreset],
             activePresetName: "Auto"
         )
+    }
+
+    /// Clamps all numeric fields to safe, finite bounds so invalid/NaN client configs
+    /// can never poison smoothing state or disable thermal failsafes.
+    public func sanitized() -> FanboyConfig {
+        func clampFinite(_ v: Double, fallback: Double, min lo: Double, max hi: Double) -> Double {
+            guard v.isFinite else { return fallback }
+            return Swift.min(Swift.max(v, lo), hi)
+        }
+
+        func sanitizeMode(_ mode: FanControlMode) -> FanControlMode {
+            switch mode {
+            case .auto:
+                return .auto
+            case .constant(let rpm):
+                return .constant(rpm: clampFinite(rpm, fallback: 1500, min: 0, max: 12_000))
+            case .sensorBased(let rules):
+                let cleanRules = rules.map { r -> SensorRule in
+                    let minT = clampFinite(r.minTemp, fallback: 55, min: 15, max: 105)
+                    let maxT = clampFinite(r.maxTemp, fallback: 85, min: minT + 2, max: 110)
+                    return SensorRule(
+                        id: r.id,
+                        sensorId: r.sensorId,
+                        sensorName: r.sensorName,
+                        minTemp: minT,
+                        maxTemp: maxT,
+                        enabled: r.enabled
+                    )
+                }
+                return .sensorBased(rules: cleanRules)
+            }
+        }
+
+        var copy = self
+        copy.smoothing = SmoothingConfig(
+            emaAlpha: clampFinite(smoothing.emaAlpha, fallback: 0.35, min: 0.05, max: 1.0),
+            hysteresisCelsius: clampFinite(smoothing.hysteresisCelsius, fallback: 2.0, min: 0.0, max: 15.0),
+            maxRampUpRPMPerSec: clampFinite(smoothing.maxRampUpRPMPerSec, fallback: 450, min: 25, max: 5000),
+            maxRampDownRPMPerSec: clampFinite(smoothing.maxRampDownRPMPerSec, fallback: 160, min: 25, max: 5000),
+            pollIntervalSeconds: clampFinite(smoothing.pollIntervalSeconds, fallback: 1.0, min: 0.5, max: 5.0)
+        )
+        copy.failsafe = FailsafeConfig(
+            revertToAutoOnExit: failsafe.revertToAutoOnExit,
+            maxConsecutiveSensorFailures: min(max(failsafe.maxConsecutiveSensorFailures, 1), 60),
+            emergencyTempCelsius: clampFinite(failsafe.emergencyTempCelsius, fallback: 98.0, min: 75.0, max: 108.0)
+        )
+        copy.fanModes = fanModes.mapValues(sanitizeMode)
+        copy.presets = presets.map { p in
+            FanPreset(id: p.id, name: p.name, fanModes: p.fanModes.mapValues(sanitizeMode))
+        }
+        return copy
     }
 }
 

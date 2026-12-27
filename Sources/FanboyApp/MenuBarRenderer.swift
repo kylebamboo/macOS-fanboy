@@ -5,19 +5,14 @@ import FanboyCore
 /// NEVER expands or shrinks as RPM or temperatures change digit counts.
 @MainActor
 enum MenuBarRenderer {
-    struct Item {
-        let label: String?
-        let value: String
-        let valueSlotWidth: CGFloat
-    }
-
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
     private static let sepFont = NSFont.systemFont(ofSize: 11.0, weight: .regular)
 
     static func render(
         showRPM: Bool,
         currentRPM: Double?,
-        pinnedSensors: [SensorReading]
+        pinnedSensorIds: [String],
+        sensorMap: [String: SensorReading]
     ) -> NSImage {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -46,10 +41,11 @@ enum MenuBarRenderer {
             segments.append((nil, 0, valText, rpmSlotWidth))
         }
 
-        for sensor in pinnedSensors {
-            let short = sensor.shortName
+        for sid in pinnedSensorIds {
+            let sensor = sensorMap[sid]
+            let short = sensor?.shortName ?? VirtualSensorID.fallbackShortName(for: sid)
             let pWidth = ceil((short as NSString).size(withAttributes: attrs).width)
-            let valText = "\(Int(sensor.celsius.rounded()))°"
+            let valText = sensor.map { "\(Int($0.celsius.rounded()))°" } ?? "--°"
             segments.append((short, pWidth, valText, tempSlotWidth))
         }
 

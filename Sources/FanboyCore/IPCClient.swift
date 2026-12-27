@@ -175,7 +175,7 @@ public enum ConfigStore {
             return FanboyConfig.defaultConfig()
         }
         let decoder = JSONDecoder()
-        return (try? decoder.decode(FanboyConfig.self, from: data)) ?? FanboyConfig.defaultConfig()
+        return ((try? decoder.decode(FanboyConfig.self, from: data)) ?? FanboyConfig.defaultConfig()).sanitized()
     }
 
     public static func save(_ config: FanboyConfig, to path: String = FanboyPaths.configPath) throws {
@@ -184,13 +184,19 @@ public enum ConfigStore {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(config)
-        let tmp = dir.appendingPathComponent(".config.json.tmp")
+        let data = try encoder.encode(config.sanitized())
+        let tmp = dir.appendingPathComponent(".config.\(UUID().uuidString).tmp")
         try data.write(to: tmp, options: .atomic)
-        if FileManager.default.fileExists(atPath: path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try FileManager.default.moveItem(at: tmp, to: url)
+        _ = chmod(tmp.path, 0o644)
+        do {
+            if FileManager.default.fileExists(atPath: path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            throw error
         }
     }
 }
