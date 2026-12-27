@@ -1,0 +1,16 @@
+#!/bin/zsh
+set -euo pipefail
+
+DAEMON_BIN="/Library/Application Support/Fanboy/fanboyd"
+PLIST="/Library/LaunchDaemons/io.fanboy.daemon.plist"
+LABEL="io.fanboy.daemon"
+
+chown root:wheel "$DAEMON_BIN"
+chmod 755 "$DAEMON_BIN"
+chown root:wheel "$PLIST"
+chmod 644 "$PLIST"
+
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+launchctl bootstrap system "$PLIST"
+launchctl kickstart -k "system/$LABEL" || true
+exit 0
